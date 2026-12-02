@@ -27,9 +27,19 @@ import java.util.Optional;
 final class FlatNamespaceStrategyImpl implements NamespaceStrategy {
 
   private final GcsClient gcsClient;
+  private final GcsFileSystemOptions fileSystemOptions;
 
   FlatNamespaceStrategyImpl(GcsClient gcsClient) {
-    this.gcsClient = gcsClient;
+    this(gcsClient, GcsFileSystemOptions.builder().build());
+  }
+
+  FlatNamespaceStrategyImpl(GcsClient gcsClient, GcsFileSystemOptions fileSystemOptions) {
+    this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
+    this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
+  }
+
+  GcsFileSystemOptions getFileSystemOptions() {
+    return fileSystemOptions;
   }
 
   @Override

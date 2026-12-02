@@ -29,9 +29,19 @@ final class HierarchicalNamespaceStrategyImpl implements NamespaceStrategy {
       LoggerFactory.getLogger(HierarchicalNamespaceStrategyImpl.class);
 
   private final GcsClient gcsClient;
+  private final GcsFileSystemOptions fileSystemOptions;
 
   HierarchicalNamespaceStrategyImpl(GcsClient gcsClient) {
-    this.gcsClient = gcsClient;
+    this(gcsClient, GcsFileSystemOptions.builder().build());
+  }
+
+  HierarchicalNamespaceStrategyImpl(GcsClient gcsClient, GcsFileSystemOptions fileSystemOptions) {
+    this.gcsClient = checkNotNull(gcsClient, "gcsClient must not be null");
+    this.fileSystemOptions = checkNotNull(fileSystemOptions, "fileSystemOptions must not be null");
+  }
+
+  GcsFileSystemOptions getFileSystemOptions() {
+    return fileSystemOptions;
   }
 
   @Override

@@ -49,13 +49,16 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import javax.annotation.Nullable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -155,8 +158,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
                     telemetry,
                     cacheManager.getBucketPropertiesCache(),
                     fileSystemOptions.getGcsAuthOptions()));
-    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient);
-    this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
+    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
+    this.hnsStrategy =
+        new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
 
   private static Credentials createCredentials(GcsFileSystemOptions fileSystemOptions) {
@@ -188,8 +192,9 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     this.statusExecutorServiceSupplier = initializeStatusExecutionServiceSupplier();
     this.telemetry = telemetry;
     this.cacheManager = cacheManager;
-    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient);
-    this.hnsStrategy = new HierarchicalNamespaceStrategyImpl(this.gcsClient);
+    this.flatStrategy = new FlatNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
+    this.hnsStrategy =
+        new HierarchicalNamespaceStrategyImpl(this.gcsClient, this.fileSystemOptions);
   }
 
   @VisibleForTesting
@@ -266,7 +271,7 @@ public class GcsFileSystemImpl implements GcsFileSystem {
         "Expected a bucket, directory or object but got: %s",
         itemId);
     // Listing ignores content generation; strip it once so lookups and error messages omit it.
-    GcsItemId targetId = withoutContentGeneration(itemId);
+    GcsItemId targetId = UriUtil.withoutContentGeneration(itemId);
     // Checked here, before any request: a listing handed to the status executor would not see the
     // interrupt of this thread, and a finished lookup returns without checking for it.
     if (Thread.currentThread().isInterrupted()) {
@@ -298,15 +303,6 @@ public class GcsFileSystemImpl implements GcsFileSystem {
     }
     StartedDirectoryListing started = getFromFuture(firstPageFuture);
     return toSortedFileInfos(started.complete(targetId));
-  }
-
-  private static GcsItemId withoutContentGeneration(GcsItemId itemId) {
-    if (itemId.getContentGeneration().isEmpty()) {
-      return itemId;
-    }
-    GcsItemId.Builder builder = GcsItemId.builder().setBucketName(itemId.getBucketName());
-    itemId.getObjectName().ifPresent(builder::setObjectName);
-    return builder.build();
   }
 
   private List<GcsItemInfo> listDirectory(GcsItemId itemId) throws IOException {
@@ -410,6 +406,110 @@ public class GcsFileSystemImpl implements GcsFileSystem {
       Throwables.throwIfInstanceOf(cause, IOException.class);
       Throwables.throwIfUnchecked(cause);
       throw new IOException(cause);
+    }
+  }
+
+  static Optional<GcsItemInfo> lookupDirectoryInfoOptional(
+      NamespaceStrategy strategy, GcsItemId dirId, boolean inferImplicitDirectories)
+      throws IOException {
+    checkNotNull(strategy, "strategy should not be null");
+    checkNotNull(dirId, "dirId should not be null");
+    try {
+      return Optional.of(strategy.getDirectoryInfo(dirId, inferImplicitDirectories));
+    } catch (FileNotFoundException e) {
+      return Optional.empty();
+    }
+  }
+
+  static void cancelIfPresent(@Nullable Future<?> future) {
+    if (future != null) {
+      future.cancel(true);
+    }
+  }
+
+  ImplicitParentRepair startImplicitParentRepair(NamespaceStrategy strategy, GcsItemId itemId) {
+    checkNotNull(strategy, "strategy should not be null");
+    checkNotNull(itemId, "itemId should not be null");
+    Optional<GcsItemId> parentOpt = UriUtil.getParentId(itemId);
+    if (parentOpt.isEmpty() || !parentOpt.get().isGcsObject()) {
+      return ImplicitParentRepair.NO_OP;
+    }
+    GcsItemId parentId = parentOpt.get();
+    String parentName = parentId.getObjectName().orElse("");
+    if (parentName.startsWith(PATH_DELIMITER)
+        || parentName.contains(PATH_DELIMITER + PATH_DELIMITER)
+        || UriUtil.hasDotSegment(parentName)) {
+      return ImplicitParentRepair.NO_OP;
+    }
+    try {
+      Future<Optional<GcsItemInfo>> probeFuture =
+          statusExecutorServiceSupplier
+              .get()
+              .submit(
+                  () ->
+                      lookupDirectoryInfoOptional(
+                          strategy, parentId, /* inferImplicitDirectories= */ false));
+      return new ImplicitParentRepair(gcsClient, parentId, probeFuture);
+    } catch (RejectedExecutionException e) {
+      // Log only the bucket at WARN: directory names may contain sensitive data.
+      LOG.warn(
+          "Skipping implicit parent directory repair in bucket {} because executor is shut down",
+          parentId.getBucketName());
+      LOG.debug(
+          "Skipped implicit parent directory repair for {}", UriUtil.getStringPath(parentId), e);
+      return ImplicitParentRepair.NO_OP;
+    }
+  }
+
+  static final class ImplicitParentRepair {
+
+    static final ImplicitParentRepair NO_OP = new ImplicitParentRepair(null, null, null);
+
+    @Nullable private final GcsClient gcsClient;
+    @Nullable private final GcsItemId parentId;
+    @Nullable private final Future<Optional<GcsItemInfo>> parentProbeFuture;
+
+    private ImplicitParentRepair(
+        @Nullable GcsClient gcsClient,
+        @Nullable GcsItemId parentId,
+        @Nullable Future<Optional<GcsItemInfo>> parentProbeFuture) {
+      this.gcsClient = gcsClient;
+      this.parentId = parentId;
+      this.parentProbeFuture = parentProbeFuture;
+    }
+
+    void cancel() {
+      cancelIfPresent(parentProbeFuture);
+    }
+
+    void repair() {
+      if (parentProbeFuture == null) {
+        return;
+      }
+      try {
+        Optional<GcsItemInfo> existingParent = getFromFuture(parentProbeFuture);
+        if (existingParent.isEmpty()) {
+          gcsClient.createEmptyObject(parentId);
+        }
+      } catch (IOException | RuntimeException e) {
+        // Preserve any calling-thread interrupt without setting the flag on SocketTimeoutException
+        // (which extends InterruptedIOException) or a background-thread interruption.
+        // Log only the bucket at WARN: directory names may contain sensitive data.
+        if (Thread.currentThread().isInterrupted()) {
+          LOG.warn(
+              "Interrupted while repairing implicit parent directory in bucket {}",
+              parentId.getBucketName());
+          LOG.debug(
+              "Interrupted while repairing implicit parent directory {}",
+              UriUtil.getStringPath(parentId),
+              e);
+        } else {
+          LOG.warn(
+              "Failed to repair implicit parent directory in bucket {}", parentId.getBucketName());
+          LOG.debug(
+              "Failed to repair implicit parent directory {}", UriUtil.getStringPath(parentId), e);
+        }
+      }
     }
   }
 

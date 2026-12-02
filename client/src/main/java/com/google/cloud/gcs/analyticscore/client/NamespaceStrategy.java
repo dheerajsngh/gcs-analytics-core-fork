@@ -16,12 +16,17 @@
 
 package com.google.cloud.gcs.analyticscore.client;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkNotNull;
+import static com.google.common.base.Strings.isNullOrEmpty;
+
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.FileAlreadyExistsException;
 import java.util.List;
+import java.util.Optional;
 
 /**
  * Strategy interface for handling directory operations across different namespace models (Flat vs.
@@ -128,4 +133,39 @@ interface NamespaceStrategy {
    */
   List<GcsItemInfo> completeDirectoryListing(GcsItemId id, GcsListPage<GcsItemInfo> firstPage)
       throws IOException;
+
+  /**
+   * Throws {@link InterruptedIOException} (preserving the thread's interrupt status) if the current
+   * thread has been interrupted.
+   */
+  static void checkNotInterrupted(GcsItemId itemId, String operation)
+      throws InterruptedIOException {
+    checkNotNull(itemId, "itemId must not be null");
+    checkArgument(!isNullOrEmpty(operation), "operation must not be null or empty");
+    if (Thread.currentThread().isInterrupted()) {
+      throw new InterruptedIOException(
+          "Interrupted while " + operation + ": " + UriUtil.getStringPath(itemId));
+    }
+  }
+
+  /**
+   * Returns an identifier for {@code itemInfo} carrying a positive content generation if known from
+   * either {@link GcsItemInfo#getItemId()} or {@link GcsItemInfo#getContentGeneration()}, or
+   * without any generation otherwise.
+   */
+  static GcsItemId itemIdWithPositiveGeneration(GcsItemInfo itemInfo) {
+    checkNotNull(itemInfo, "itemInfo must not be null");
+    GcsItemId itemId = itemInfo.getItemId();
+    if (itemId.getContentGeneration().filter(gen -> gen > 0L).isPresent()) {
+      return itemId;
+    }
+    Optional<Long> infoGen = itemInfo.getContentGeneration().filter(gen -> gen > 0L);
+    if (infoGen.isPresent()) {
+      GcsItemId.Builder builder = GcsItemId.builder().setBucketName(itemId.getBucketName());
+      itemId.getObjectName().ifPresent(builder::setObjectName);
+      builder.setContentGeneration(infoGen.get());
+      return builder.build();
+    }
+    return UriUtil.withoutContentGeneration(itemId);
+  }
 }

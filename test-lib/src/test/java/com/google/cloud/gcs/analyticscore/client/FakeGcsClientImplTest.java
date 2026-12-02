@@ -144,6 +144,112 @@ class FakeGcsClientImplTest {
   }
 
   @Test
+  void createEmptyObject_missingObject_createsZeroByteObject() throws IOException {
+    GcsItemId itemId = id("create-empty-bucket", "empty.txt");
+
+    fakeGcsClient.createEmptyObject(itemId, GcsWriteOptions.builder().build());
+
+    assertThat(fakeGcsClient.getGcsItemInfo(itemId).getSize()).isEqualTo(0L);
+  }
+
+  @Test
+  void createEmptyObject_existingZeroByteDirectoryMarker_isIdempotent() throws IOException {
+    GcsItemId dirId = id("create-empty-dir-bucket", "dir/");
+    fakeGcsClient.createEmptyObject(dirId, GcsWriteOptions.builder().build());
+
+    assertDoesNotThrow(
+        () -> fakeGcsClient.createEmptyObject(dirId, GcsWriteOptions.builder().build()));
+    assertThat(fakeGcsClient.getGcsItemInfo(dirId).getSize()).isEqualTo(0L);
+  }
+
+  @Test
+  void createEmptyObject_nonEmptyObjectAtDirectoryMarker_throwsFileAlreadyExistsException() {
+    GcsItemId dirId = id("create-empty-conflict-dir-bucket", "dir/");
+    putBlob("create-empty-conflict-dir-bucket", "dir/", "payload");
+
+    assertThrows(
+        FileAlreadyExistsException.class,
+        () -> fakeGcsClient.createEmptyObject(dirId, GcsWriteOptions.builder().build()));
+  }
+
+  @Test
+  void createEmptyObject_overwriteExistingFalseOnExistingFile_throwsFileAlreadyExistsException() {
+    GcsItemId fileId = id("create-empty-no-overwrite-bucket", "file.txt");
+    putBlob("create-empty-no-overwrite-bucket", "file.txt", "abc");
+    GcsWriteOptions noOverwrite = GcsWriteOptions.builder().setOverwriteExisting(false).build();
+
+    assertThrows(
+        FileAlreadyExistsException.class,
+        () -> fakeGcsClient.createEmptyObject(fileId, noOverwrite));
+  }
+
+  @Test
+  void createEmptyObject_generationPreconditions_enforcesMatchAndMismatch() throws IOException {
+    String bucket = "create-empty-gen-bucket";
+    GcsWriteOptions overwriteOptions = GcsWriteOptions.builder().setOverwriteExisting(true).build();
+    GcsItemId absentWithGen0 =
+        GcsItemId.builder()
+            .setBucketName(bucket)
+            .setObjectName("new-file.txt")
+            .setContentGeneration(0L)
+            .build();
+    fakeGcsClient.createEmptyObject(absentWithGen0, overwriteOptions);
+    assertThat(fakeGcsClient.getGcsItemInfo(id(bucket, "new-file.txt")).getSize()).isEqualTo(0L);
+    assertThrows(
+        IOException.class, () -> fakeGcsClient.createEmptyObject(absentWithGen0, overwriteOptions));
+
+    GcsItemId existingId = id(bucket, "existing.txt");
+    StorageTestUtils.createBlobInStorage(FakeGcsClientImpl.storage, existingId, 1L, "non-empty");
+    long existingGen =
+        fakeGcsClient.getGcsItemInfo(existingId).getContentGeneration().orElseThrow();
+
+    GcsItemId wrongGen =
+        GcsItemId.builder()
+            .setBucketName(bucket)
+            .setObjectName("existing.txt")
+            .setContentGeneration(existingGen + 1)
+            .build();
+    assertThrows(
+        IOException.class, () -> fakeGcsClient.createEmptyObject(wrongGen, overwriteOptions));
+    assertThat(fakeGcsClient.getGcsItemInfo(existingId).getSize()).isEqualTo(9L);
+
+    GcsItemId matchingGen =
+        GcsItemId.builder()
+            .setBucketName(bucket)
+            .setObjectName("existing.txt")
+            .setContentGeneration(existingGen)
+            .build();
+    fakeGcsClient.createEmptyObject(matchingGen, overwriteOptions);
+    assertThat(fakeGcsClient.getGcsItemInfo(existingId).getSize()).isEqualTo(0L);
+
+    GcsItemId missingWithPositiveGen =
+        GcsItemId.builder()
+            .setBucketName(bucket)
+            .setObjectName("missing.txt")
+            .setContentGeneration(123L)
+            .build();
+    assertThrows(
+        IOException.class,
+        () -> fakeGcsClient.createEmptyObject(missingWithPositiveGen, overwriteOptions));
+  }
+
+  @Test
+  void createEmptyObject_invalidArguments_throws() {
+    GcsWriteOptions options = GcsWriteOptions.builder().build();
+    GcsItemId bucketId = GcsItemId.builder().setBucketName("create-empty-invalid").build();
+
+    assertThrows(NullPointerException.class, () -> fakeGcsClient.createEmptyObject(null, options));
+    assertThrows(
+        NullPointerException.class,
+        () -> fakeGcsClient.createEmptyObject(id("create-empty-invalid", "f"), null));
+    assertThrows(
+        IllegalArgumentException.class, () -> fakeGcsClient.createEmptyObject(bucketId, options));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> fakeGcsClient.createEmptyObject(GcsItemId.ROOT, options));
+  }
+
+  @Test
   void listObjectsPage_listDirectory_separatesSelfMarkerAndDeduplicatesChildPrefix()
       throws IOException {
     String bucket = "list-dir-bucket";

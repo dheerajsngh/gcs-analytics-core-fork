@@ -53,6 +53,7 @@ import java.io.IOException;
 import java.io.InterruptedIOException;
 import java.io.UncheckedIOException;
 import java.net.Authenticator;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.channels.WritableByteChannel;
@@ -3288,6 +3289,309 @@ class GcsFileSystemImplTest {
         assertThrows(UncheckedIOException.class, () -> new GcsFileSystemImpl(options));
 
     assertThat(exception).hasCauseThat().isInstanceOf(IOException.class);
+  }
+
+  @Test
+  void constructors_passFileSystemOptionsToStrategies() {
+    GcsFileSystemOptions customOptions =
+        testOptionsBuilder().setCreateItemsConflictCheckEnabled(false).build();
+
+    try (GcsFileSystemImpl fromOptions = new GcsFileSystemImpl(customOptions);
+        GcsFileSystemImpl fromClient = new GcsFileSystemImpl(mockClient, customOptions)) {
+      assertThat(fromOptions.getFlatStrategy().getFileSystemOptions())
+          .isSameInstanceAs(customOptions);
+      assertThat(fromOptions.getHnsStrategy().getFileSystemOptions())
+          .isSameInstanceAs(customOptions);
+      assertThat(fromClient.getFlatStrategy().getFileSystemOptions())
+          .isSameInstanceAs(customOptions);
+      assertThat(fromClient.getHnsStrategy().getFileSystemOptions())
+          .isSameInstanceAs(customOptions);
+    }
+  }
+
+  @Test
+  void lookupDirectoryInfoOptional_foundMissingAndIoFailure_behavesAsExpected() throws IOException {
+    NamespaceStrategy strategy = mock(NamespaceStrategy.class);
+    GcsItemId dirId = GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/").build();
+    GcsItemInfo dirInfo = GcsItemInfo.createPlaceholderDirectory(dirId);
+    when(strategy.getDirectoryInfo(dirId, false)).thenReturn(dirInfo);
+
+    assertThat(GcsFileSystemImpl.lookupDirectoryInfoOptional(strategy, dirId, false))
+        .hasValue(dirInfo);
+
+    when(strategy.getDirectoryInfo(dirId, false))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(dirId));
+    assertThat(GcsFileSystemImpl.lookupDirectoryInfoOptional(strategy, dirId, false)).isEmpty();
+
+    IOException ioFailure = new IOException("network error");
+    when(strategy.getDirectoryInfo(dirId, true)).thenThrow(ioFailure);
+    assertThat(
+            assertThrows(
+                IOException.class,
+                () -> GcsFileSystemImpl.lookupDirectoryInfoOptional(strategy, dirId, true)))
+        .isSameInstanceAs(ioFailure);
+  }
+
+  @Test
+  void cancelIfPresent_nullAndNonNullFuture_handlesSafely() {
+    Future<?> future = mock(Future.class);
+
+    assertDoesNotThrow(() -> GcsFileSystemImpl.cancelIfPresent(null));
+    GcsFileSystemImpl.cancelIfPresent(future);
+
+    verify(future).cancel(true);
+  }
+
+  @Test
+  void startImplicitParentRepair_implicitParent_createsEmptyMarkerObject() throws IOException {
+    GcsItemId fileId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/b/file.txt").build();
+    GcsItemId parentDir =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/b/").build();
+    when(mockClient.getGcsItemInfo(parentDir))
+        .thenThrow(GcsExceptionUtil.createFileNotFoundException(parentDir));
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(false).build())) {
+      GcsFileSystemImpl.ImplicitParentRepair repair =
+          fs.startImplicitParentRepair(fs.getFlatStrategy(), fileId);
+      repair.repair();
+    }
+
+    verify(mockClient).getGcsItemInfo(parentDir);
+    verify(mockClient).createEmptyObject(parentDir);
+  }
+
+  @Test
+  void startImplicitParentRepair_explicitParent_skipsCreateEmptyObject() throws IOException {
+    GcsItemId fileId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/file.txt").build();
+    GcsItemId parentDir =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/").build();
+    when(mockClient.getGcsItemInfo(parentDir))
+        .thenReturn(GcsItemInfo.createPlaceholderDirectory(parentDir));
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(false).build())) {
+      GcsFileSystemImpl.ImplicitParentRepair repair =
+          fs.startImplicitParentRepair(fs.getFlatStrategy(), fileId);
+      repair.repair();
+    }
+
+    verify(mockClient).getGcsItemInfo(parentDir);
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void startImplicitParentRepair_nonObjectParents_returnsNoOp() throws IOException {
+    GcsItemId bucketId = GcsItemId.builder().setBucketName(TEST_BUCKET).build();
+    GcsItemId topFile =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("top.txt").build();
+    GcsItemId topDir = GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("top/").build();
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(false).build())) {
+      for (GcsItemId id : List.of(GcsItemId.ROOT, bucketId, topFile, topDir)) {
+        GcsFileSystemImpl.ImplicitParentRepair repair =
+            fs.startImplicitParentRepair(fs.getFlatStrategy(), id);
+        repair.cancel();
+        repair.repair();
+      }
+    }
+
+    verify(mockClient, never()).getGcsItemInfo(any());
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"a/../b", "a/./b", "./b", "../b", "/a/b", "a//b", "a/b//c"})
+  void startImplicitParentRepair_poisonedParent_skipsProbeAndCreate(String objectName)
+      throws IOException {
+    GcsItemId itemId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName(objectName).build();
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(false).build())) {
+      GcsFileSystemImpl.ImplicitParentRepair repair =
+          fs.startImplicitParentRepair(fs.getFlatStrategy(), itemId);
+      repair.repair();
+    }
+
+    verify(mockClient, never()).getGcsItemInfo(any());
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void startImplicitParentRepair_cancelOnFailure_cancelsInFlightProbe() throws Exception {
+    GcsItemId fileId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/file.txt").build();
+    GcsItemId parentDir =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/").build();
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch interrupted = new CountDownLatch(1);
+    NamespaceStrategy strategy = mock(NamespaceStrategy.class);
+    when(strategy.getDirectoryInfo(parentDir, false))
+        .thenAnswer(
+            inv -> {
+              started.countDown();
+              try {
+                new CountDownLatch(1).await();
+              } catch (InterruptedException e) {
+                interrupted.countDown();
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("cancelled");
+              }
+              return GcsItemInfo.createPlaceholderDirectory(parentDir);
+            });
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(true).build())) {
+      GcsFileSystemImpl.ImplicitParentRepair repair =
+          fs.startImplicitParentRepair(strategy, fileId);
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      repair.cancel();
+      assertThat(interrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void startImplicitParentRepair_executorShutDown_returnsNoOpWithoutThrowing() throws IOException {
+    GcsItemId fileId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/file.txt").build();
+    GcsFileSystemImpl closedFs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(true).build());
+    closedFs.close();
+
+    GcsFileSystemImpl.ImplicitParentRepair repair =
+        closedFs.startImplicitParentRepair(closedFs.getFlatStrategy(), fileId);
+    repair.repair();
+
+    verify(mockClient, never()).getGcsItemInfo(any());
+    verify(mockClient, never()).createEmptyObject(any());
+  }
+
+  @Test
+  void startImplicitParentRepair_failures_swallowsIOAndRuntimePreservesInterruptAndPropagatesError()
+      throws IOException {
+    GcsItemId fileId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/file.txt").build();
+    GcsItemId parentDir =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/").build();
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(false).build())) {
+      NamespaceStrategy strategy = fs.getFlatStrategy();
+
+      doThrow(new AccessDeniedException("gs://" + TEST_BUCKET + "/a/"))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      assertDoesNotThrow(() -> fs.startImplicitParentRepair(strategy, fileId).repair());
+      verify(mockClient, never()).createEmptyObject(any());
+
+      doThrow(new IllegalStateException("unexpected runtime failure"))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      assertDoesNotThrow(() -> fs.startImplicitParentRepair(strategy, fileId).repair());
+
+      doThrow(GcsExceptionUtil.createFileNotFoundException(parentDir))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      doThrow(new IOException("repair failed")).when(mockClient).createEmptyObject(parentDir);
+      assertDoesNotThrow(() -> fs.startImplicitParentRepair(strategy, fileId).repair());
+
+      doThrow(new SocketTimeoutException("probe read timed out"))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      assertDoesNotThrow(() -> fs.startImplicitParentRepair(strategy, fileId).repair());
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+      doThrow(GcsExceptionUtil.createFileNotFoundException(parentDir))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      doThrow(new SocketTimeoutException("create read timed out"))
+          .when(mockClient)
+          .createEmptyObject(parentDir);
+      assertDoesNotThrow(() -> fs.startImplicitParentRepair(strategy, fileId).repair());
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+      doThrow(new InterruptedIOException("background probe interrupted"))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      assertDoesNotThrow(() -> fs.startImplicitParentRepair(strategy, fileId).repair());
+      assertThat(Thread.currentThread().isInterrupted()).isFalse();
+
+      AssertionError probeError = new AssertionError("fatal probe error");
+      doThrow(probeError).when(mockClient).getGcsItemInfo(parentDir);
+      assertThat(
+              assertThrows(
+                  AssertionError.class,
+                  () -> fs.startImplicitParentRepair(strategy, fileId).repair()))
+          .isSameInstanceAs(probeError);
+
+      OutOfMemoryError createError = new OutOfMemoryError("fatal repair error");
+      doThrow(GcsExceptionUtil.createFileNotFoundException(parentDir))
+          .when(mockClient)
+          .getGcsItemInfo(parentDir);
+      doThrow(createError).when(mockClient).createEmptyObject(parentDir);
+      assertThat(
+              assertThrows(
+                  OutOfMemoryError.class,
+                  () -> fs.startImplicitParentRepair(strategy, fileId).repair()))
+          .isSameInstanceAs(createError);
+    }
+  }
+
+  @Test
+  void startImplicitParentRepair_callerThreadInterrupted_swallowsAndPreservesInterruptFlag()
+      throws Exception {
+    GcsItemId fileId =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/file.txt").build();
+    GcsItemId parentDir =
+        GcsItemId.builder().setBucketName(TEST_BUCKET).setObjectName("a/").build();
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch probeInterrupted = new CountDownLatch(1);
+
+    when(mockClient.getGcsItemInfo(parentDir))
+        .thenAnswer(
+            invocation -> {
+              started.countDown();
+              try {
+                Thread.sleep(10_000);
+              } catch (InterruptedException e) {
+                probeInterrupted.countDown();
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("probe interrupted");
+              }
+              throw GcsExceptionUtil.createFileNotFoundException(parentDir);
+            });
+
+    try (GcsFileSystemImpl fs =
+        new GcsFileSystemImpl(
+            mockClient, testOptionsBuilder().setMetadataLookupParallelEnabled(true).build())) {
+      GcsFileSystemImpl.ImplicitParentRepair repair =
+          fs.startImplicitParentRepair(fs.getFlatStrategy(), fileId);
+      assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
+      boolean stillInterrupted;
+      Thread.currentThread().interrupt();
+      try {
+        assertDoesNotThrow(repair::repair);
+      } finally {
+        stillInterrupted = Thread.interrupted();
+      }
+      assertThat(stillInterrupted).isTrue();
+      assertThat(probeInterrupted.await(5, TimeUnit.SECONDS)).isTrue();
+    }
+
+    verify(mockClient, never()).createEmptyObject(any());
   }
 
   @SuppressWarnings("unchecked")
